@@ -177,7 +177,7 @@ func run(pass *analysis.Pass) (any, error) {
 					continue
 				}
 
-				isNil, onlyGlobal := nilness.MayReturnNil(obj, idx)
+				isNil, onlyGlobal, _ := nilness.MayReturnNil(obj, idx)
 				if typedness.MustReturnTyped(obj, idx) && isNil && !onlyGlobal && !code.IsInTest(pass, binop) {
 					// Don't flag these comparisons in tests. Tests
 					// may be explicitly enforcing the invariant that

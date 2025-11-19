@@ -38,23 +38,24 @@ var Analysis = &analysis.Analyzer{
 	ResultType: reflect.TypeOf((*Result)(nil)),
 }
 
-// MayReturnNil reports whether the ret's return value of fn might be
-// a typed or untyped nil value. The value of ret is zero-based. When
-// globalOnly is true, the only possible nil values are global
-// variables.
+// MayReturnNil reports whether the ret's return value of fn might be a typed or
+// untyped nil value. The value of ret is zero-based. When globalOnly is true,
+// the only possible nil values are global variables. When nilOnlyIfError is
+// true, the return value can only be nil if the same function returns a
+// non-nil error result.
 //
 // The analysis has false positives: MayReturnNil can incorrectly
 // report true, but never incorrectly reports false.
-func (r *Result) MayReturnNil(fn *types.Func, ret int) (yes bool, globalOnly bool) {
+func (r *Result) MayReturnNil(fn *types.Func, ret int) (mayBeNil bool, globalOnly bool, nilOnlyIfErr bool) {
 	if !typeutil.IsPointerLike(fn.Type().(*types.Signature).Results().At(ret).Type()) {
-		return false, false
+		return false, false, false
 	}
 	if len(r.m[fn]) == 0 {
-		return true, false
+		return true, false, false
 	}
 
 	v := r.m[fn][ret]
-	return v != neverNil, v == onlyGlobal
+	return v != neverNil, v == onlyGlobal, v == nilOnlyIfError
 }
 
 func run(pass *analysis.Pass) (any, error) {
@@ -76,9 +77,10 @@ func run(pass *analysis.Pass) (any, error) {
 type neverNilness uint8
 
 const (
-	neverNil   neverNilness = 1
-	onlyGlobal neverNilness = 2
-	nilly      neverNilness = 3
+	neverNil       neverNilness = 1
+	onlyGlobal     neverNilness = 2
+	nilOnlyIfError neverNilness = 3
+	nilly          neverNilness = 4
 )
 
 func (n neverNilness) String() string {
@@ -87,6 +89,8 @@ func (n neverNilness) String() string {
 		return "never"
 	case onlyGlobal:
 		return "global"
+	case nilOnlyIfError:
+		return "nilOnlyIfError"
 	case nilly:
 		return "nil"
 	default:
@@ -239,12 +243,22 @@ func impl(pass *analysis.Pass, fn *ir.Function, seenFns map[*ir.Function]struct{
 	ret := fn.Exit.Control().(*ir.Return)
 	out := make([]neverNilness, len(ret.Results))
 	export := false
-	for i, v := range ret.Results {
+	errIdx := errorResultIndex(fn.Signature.Results())
+	var errValue ir.Value
+	if errIdx >= 0 {
+		errValue = ret.Results[errIdx]
+	}
+	for i, res := range ret.Results {
 		// OPT(dh): couldn't we check the result type's pointer-likeness early, and skip
 		// processing the return value altogether?
-		v := mightReturnNil(v)
-		out[i] = v
-		if v != nilly && typeutil.IsPointerLike(fn.Signature.Results().At(i).Type()) {
+		n := mightReturnNil(res)
+		if errIdx >= 0 && i != errIdx && typeutil.IsPointerLike(fn.Signature.Results().At(i).Type()) && n == nilly {
+			if resultNilOnlyIfError(res, errValue, fn.Exit, mightReturnNil) {
+				n = nilOnlyIfError
+			}
+		}
+		out[i] = n
+		if n != nilly && typeutil.IsPointerLike(fn.Signature.Results().At(i).Type()) {
 			export = true
 		}
 	}
@@ -252,4 +266,110 @@ func impl(pass *analysis.Pass, fn *ir.Function, seenFns map[*ir.Function]struct{
 		pass.ExportObjectFact(fn.Object(), &neverReturnsNilFact{out})
 	}
 	return out
+}
+
+// builtinError caches the predeclared error interface for repeated assignability checks.
+var builtinError = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+
+// errorResultIndex reports the index of the trailing error result, or -1 if the
+// function does not return an error. We only care about the final position
+// because Go style dictates that errors come last.
+func errorResultIndex(results *types.Tuple) int {
+	n := results.Len()
+	if n == 0 {
+		return -1
+	}
+	last := results.At(n - 1).Type()
+	if isErrorType(last) {
+		return n - 1
+	}
+	return -1
+}
+
+func isErrorType(t types.Type) bool {
+	iface, ok := t.Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	return types.AssignableTo(iface, builtinError)
+}
+
+// resultNilOnlyIfError reports whether the pointer-like return value can only be
+// nil on those control-flow edges where the accompanying error value is
+// definitely non-nil. We inspect the return block's predecessors so we can
+// correlate the concrete value flowing into each result.
+func resultNilOnlyIfError(ptrValue, errValue ir.Value, exit *ir.BasicBlock, nilness func(ir.Value) neverNilness) bool {
+	if errValue == nil {
+		return false
+	}
+	preds := exit.Preds
+	foundNil := false
+	for idx := range preds {
+		ptrEdge := valueForPred(ptrValue, idx)
+		if !valueIsDefinitelyNil(ptrEdge) {
+			continue
+		}
+		foundNil = true
+		errEdge := valueForPred(errValue, idx)
+		switch nilness(errEdge) {
+		case neverNil, onlyGlobal:
+			// definitely non-nil
+		default:
+			if !valueIsDefinitelyNonNil(errEdge) {
+				return false
+			}
+		}
+	}
+	return foundNil
+}
+
+// valueForPred unwraps a phi value to obtain the operand that flows in from the
+// given predecessor. Non-phi values are returned unmodified.
+func valueForPred(v ir.Value, predIdx int) ir.Value {
+	if phi, ok := v.(*ir.Phi); ok {
+		if predIdx < len(phi.Edges) {
+			return phi.Edges[predIdx]
+		}
+	}
+	return v
+}
+
+// valueIsDefinitelyNil checks the small subset of IR instructions for which we
+// can determine with certainty that the produced value is nil.
+func valueIsDefinitelyNil(v ir.Value) bool {
+	switch v := v.(type) {
+	case *ir.Const:
+		return v.IsNil()
+	case *ir.MakeInterface:
+		return valueIsDefinitelyNil(v.X)
+	case *ir.Convert:
+		return valueIsDefinitelyNil(v.X)
+	case *ir.ChangeType:
+		return valueIsDefinitelyNil(v.X)
+	case *ir.ChangeInterface:
+		return valueIsDefinitelyNil(v.X)
+	default:
+		return false
+	}
+}
+
+// valueIsDefinitelyNonNil mirrors valueIsDefinitelyNil for values we can prove
+// to be non-nil regardless of control flow.
+func valueIsDefinitelyNonNil(v ir.Value) bool {
+	switch v := v.(type) {
+	case *ir.Const:
+		return !v.IsNil()
+	case *ir.MakeInterface:
+		return valueIsDefinitelyNonNil(v.X)
+	case *ir.Convert:
+		return valueIsDefinitelyNonNil(v.X)
+	case *ir.ChangeType:
+		return valueIsDefinitelyNonNil(v.X)
+	case *ir.ChangeInterface:
+		return valueIsDefinitelyNonNil(v.X)
+	case *ir.Function, *ir.MakeClosure:
+		return true
+	default:
+		return false
+	}
 }

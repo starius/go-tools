@@ -4,6 +4,7 @@ import "errors"
 
 type T struct{ f *int }
 type T2 T
+var errSentinel = errors.New("sentinel")
 
 func fn1() *T {
 	if true {
@@ -100,6 +101,27 @@ func fn20() *int {
 		return x
 	}
 	return nil
+}
+
+func fn30(flag bool) (*int, error) { // want fn30:`never returns nil: \[nilOnlyIfError nil\]`
+	if !flag {
+		return new(int), nil
+	}
+	return nil, errors.New("")
+}
+
+func fn31(flag bool) (*int, error) {
+	if !flag {
+		return new(int), errors.New("")
+	}
+	return nil, nil
+}
+
+func fn32(flag bool) (*int, error) { // want fn32:`never returns nil: \[nilOnlyIfError nil\]`
+	if flag {
+		return nil, errSentinel
+	}
+	return new(int), nil
 }
 
 func fn27[T ~struct{ F int }]() T {
